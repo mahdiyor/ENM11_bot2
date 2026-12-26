@@ -34,32 +34,38 @@ _TG_ID = re.compile(r"^[1-9][0-9]{0,14}$")
 
 
 class ValidationError(ValueError):
-    pass
+    """Carries a stable `code` and the `field` name so the bot can show a translated message."""
+
+    def __init__(self, code: str, field: str, **params):
+        super().__init__(f"{field}: {code}")
+        self.code = code
+        self.field = field
+        self.params = params
 
 
 def clean_text(value: str, field: str, min_len: int, max_len: int) -> str:
     if not isinstance(value, str):
-        raise ValidationError(f"Please send {field} as plain text.")
+        raise ValidationError("bad_type", field)
     s = re.sub(r"\s+", " ", _CONTROL.sub(" ", value)).strip()
     if len(s) < min_len:
-        raise ValidationError(f"The {field} is too short (minimum {min_len} characters).")
+        raise ValidationError("too_short", field, min=min_len)
     if len(s) > max_len:
-        raise ValidationError(f"The {field} is too long (maximum {max_len} characters).")
+        raise ValidationError("too_long", field, max=max_len)
     if not any(ch.isalnum() for ch in s):
-        raise ValidationError(f"The {field} must contain letters or digits.")
+        raise ValidationError("no_alnum", field)
     return s
 
 
 def validate_name(value: str) -> str:
-    return clean_text(value, "full name", 2, 80)
+    return clean_text(value, "full_name", 2, 80)
 
 
 def validate_school(value: str) -> str:
-    return clean_text(value, "school name", 2, 120)
+    return clean_text(value, "school", 2, 120)
 
 
 def validate_teacher_info(value: str) -> str:
-    return clean_text(value, "teacher identification information", 3, 200)
+    return clean_text(value, "teacher_info", 3, 200)
 
 
 def valid_request_id(value: str) -> bool:

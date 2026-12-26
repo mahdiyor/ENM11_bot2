@@ -26,12 +26,13 @@ RUN set -eu; \
       cp -r /src/bot/. ./bot/; \
     else \
       echo "NOTE: no bot/ folder in the repository; assembling it from the flat files at the repository root."; \
-      for m in __init__ admin api_client config middleware renewal security ui verification; do \
-        [ -f "/src/$m.py" ] || { echo "ERROR: $m.py is missing from the repository." >&2; exit 1; }; \
-        cp "/src/$m.py" "./bot/$m.py"; \
+      for f in /src/*.py; do \
+        b=$(basename "$f"); \
+        case "$b" in main.py|test_*.py|conftest.py|aiogram_stub.py) continue;; esac; \
+        cp "$f" "./bot/$b"; \
       done; \
     fi; \
-    for m in __init__ admin api_client config middleware renewal security ui verification; do \
+    for m in __init__ admin api_client config errors i18n lang_en lang_fa langstore language middleware render renewal security ui verification; do \
       [ -f "bot/$m.py" ] || { echo "ERROR: bot/$m.py is missing from the repository." >&2; exit 1; }; \
     done; \
     python -m compileall -q main.py bot; \

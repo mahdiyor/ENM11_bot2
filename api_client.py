@@ -10,22 +10,12 @@ from urllib.parse import urlencode
 
 import aiohttp
 
+from .errors import ApiError
 from .security import new_nonce, sign_request
 
 log = logging.getLogger("enm11.api")
 
 API_PREFIX = "/bot/v1"
-
-
-class ApiError(Exception):
-    """Error reported by the Worker. `message` is safe to show to a user."""
-
-    def __init__(self, status: int, code: str, message: str, extra: dict | None = None):
-        super().__init__(f"{status} {code}")
-        self.status = status
-        self.code = code
-        self.message = message
-        self.extra = extra or {}
 
 
 class ApiClient:
@@ -93,6 +83,13 @@ class ApiClient:
 
     async def user_status(self, tg_user_id: int):
         return await self._call("GET", f"/users/{int(tg_user_id)}/status")
+
+    async def get_lang(self, tg_user_id: int):
+        """Stored language ('fa' / 'en') or None when the user has not chosen yet."""
+        return (await self._call("GET", f"/users/{int(tg_user_id)}/lang")).get("lang")
+
+    async def set_lang(self, tg_user_id: int, lang: str):
+        await self._call("POST", f"/users/{int(tg_user_id)}/lang", body={"lang": lang})
 
     # ----------------------------------------------------------- admin side
     async def list_pending(self, offset: int = 0, limit: int = 5):

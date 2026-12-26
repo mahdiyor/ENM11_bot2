@@ -2,6 +2,8 @@
 
 Authorization is enforced twice: here (Telegram user id + private chat) and again
 by the Worker, which re-checks the admin id on every decision endpoint.
+The administrator sees everything in their own language; messages to teachers use the
+teacher's language (both languages when it is not known yet).
 """
 from __future__ import annotations
 
@@ -15,12 +17,14 @@ from aiogram.filters import BaseFilter, Command, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from .api_client import ApiClient, ApiError
+from .api_client import ApiClient
 from .config import Config
-from .security import html_escape as esc
+from .errors import ApiError
+from .i18n import Translator, tr_for
+from .langstore import LangStore
+from .render import fmt_date, key_message, rejection_message, request_card, stats_text, teacher_text
 from .security import valid_request_id, valid_tg_id
-from .ui import (RESTRICTED, admin_panel, decision_keyboard, fmt_date,
-                 nav_row, request_card)
+from .ui import admin_panel, back_keyboard, decision_keyboard, nav_row
 
 log = logging.getLogger("enm11.admin")
 PAGE = 5
@@ -44,29 +48,22 @@ class AdminOnly(BaseFilter):
 # ------------------------------------------------------- shared notification
 
 
-async def notify_admin(bot: Bot, cfg: Config, req: dict) -> bool:
-    """Send a request card with Approve/Reject buttons to the administrator."""
+async def notify_admin(bot: Bot, cfg: Config, store: LangStore, req: dict) -> bool:
+    """Send a request card with Approve/Reject buttons to the administrator (in their language)."""
+    t = Translator(await store.get_or_default(cfg.admin_id))
     try:
-        await bot.send_message(cfg.admin_id, request_card(req), reply_markup=decision_keyboard(req))
+        await bot.send_message(cfg.admin_id, request_card(t, req), reply_markup=decision_keyboard(t, req))
         return True
     except TelegramAPIError as exc:
         log.error("Could not notify administrator: %s", type(exc).__name__)
         return False
 
 
-async def deliver_key(bot: Bot, req: dict, key: str, expires_at: str) -> None:
-    """Send the plaintext key privately to the teacher. The key is never logged."""
-    renewal = req.get("type") == "RENEWAL"
-    text = (
-        f"<b>{'Your teacher access has been renewed.' if renewal else 'Your teacher access has been approved.'}</b>\n\n"
-        "Your personal ENM11 teacher key:\n"
-        f"<code>{key}</code>\n\n"
-        f"Valid until: <b>{fmt_date(expires_at)}</b> (30 days)\n"
-        "The key can be used once. Enter it in the ENM11 app to register.\n"
-        + ("Your previous key has been replaced and no longer works.\n" if renewal else "")
-        + "\nKeep it private and delete this message after use."
-    )
-    await bot.send_message(int(req["tg_user_id"]), text, protect_content=True)
+async def deliver_key(bot: Bot, store: LangStore, req: dict, key: str, expires_at: str) -> None:
+    """Send the plaintext key privately to the teacher, in their language. The key is never logged."""
+    lang = await store.get(int(req["tg_user_id"]))  # None -> both languages
+    await bot.send_message(int(req["tg_user_id"]), key_message(lang, req.get("type", ""), key, expires_at),
+                           protect_content=True)
 
 
 # ------------------------------------------------------------------ router
@@ -80,31 +77,31 @@ def create_router(cfg: Config) -> Router:
 
     # ---------------------------------------------------------------- panel
     @router.message(Command("admin"))
-    async def admin_cmd(message: Message):
-        await message.answer("<b>ENM11 Administration</b>", reply_markup=admin_panel())
+    async def admin_cmd(message: Message, t: Translator):
+        await message.answer(t("adm.title"), reply_markup=admin_panel(t))
 
     @router.callback_query(F.data == "adm:panel")
-    async def admin_panel_cb(cb: CallbackQuery):
-        await cb.message.edit_text("<b>ENM11 Administration</b>", reply_markup=admin_panel())
+    async def admin_panel_cb(cb: CallbackQuery, t: Translator):
+        await cb.message.edit_text(t("adm.title"), reply_markup=admin_panel(t))
         await cb.answer()
 
     # -------------------------------------------------------------- pending
-    async def render_pending(target, api: ApiClient, offset: int, edit: bool):
+    async def render_pending(target, api: ApiClient, offset: int, edit: bool, t: Translator):
         data = await api.list_pending(offset, PAGE)
         items, total = data["items"], data["total"]
         if not items:
-            text, kb = "No pending requests.", InlineKeyboardBuilder().button(text="Back", callback_data="adm:panel").as_markup()
+            text, kb = t("adm.pending_none"), back_keyboard(t)
         else:
-            lines = [f"<b>Pending requests</b> ({offset + 1}–{offset + len(items)} of {total})", ""]
+            lines = [t("adm.pending_header", first=offset + 1, last=offset + len(items), total=total), ""]
             b = InlineKeyboardBuilder()
             for it in items:
-                tag = "Renewal" if it["type"] == "RENEWAL" else "New"
-                lines.append(f"• <code>{esc(it['id'])}</code> — {esc(it['full_name'])} ({tag})")
-                b.row(InlineKeyboardButton(text=f"Review {it['id']}", callback_data=f"rq:{it['id']}"))
-            nav = nav_row("p", offset, PAGE, total)
+                tag = t("tag.renewal" if it["type"] == "RENEWAL" else "tag.new")
+                lines.append(t("adm.pending_line", id=it["id"], name=it["full_name"], tag=tag))
+                b.row(InlineKeyboardButton(text=t("btn.review", id=it["id"]), callback_data=f"rq:{it['id']}"))
+            nav = nav_row(t, "p", offset, PAGE, total)
             if nav:
                 b.row(*nav)
-            b.row(InlineKeyboardButton(text="Back", callback_data="adm:panel"))
+            b.row(InlineKeyboardButton(text=t("btn.back"), callback_data="adm:panel"))
             text, kb = "\n".join(lines), b.as_markup()
         if edit:
             await target.edit_text(text, reply_markup=kb)
@@ -112,70 +109,67 @@ def create_router(cfg: Config) -> Router:
             await target.answer(text, reply_markup=kb)
 
     @router.message(Command("pending"))
-    async def pending_cmd(message: Message, api: ApiClient):
+    async def pending_cmd(message: Message, api: ApiClient, t: Translator):
         try:
-            await render_pending(message, api, 0, edit=False)
+            await render_pending(message, api, 0, False, t)
         except ApiError as e:
-            await message.answer(esc(e.message))
+            await message.answer(t.error(e))
 
     @router.callback_query(F.data == "adm:pending")
-    async def pending_cb(cb: CallbackQuery, api: ApiClient):
+    async def pending_cb(cb: CallbackQuery, api: ApiClient, t: Translator):
         try:
-            await render_pending(cb.message, api, 0, edit=True)
+            await render_pending(cb.message, api, 0, True, t)
             await cb.answer()
         except ApiError as e:
-            await cb.answer(e.message, show_alert=True)
+            await cb.answer(t.error(e), show_alert=True)
 
     @router.callback_query(F.data.regexp(r"^pg:p:\d{1,4}$"))
-    async def pending_page(cb: CallbackQuery, api: ApiClient):
+    async def pending_page(cb: CallbackQuery, api: ApiClient, t: Translator):
         try:
-            await render_pending(cb.message, api, int(cb.data.split(":")[2]), edit=True)
+            await render_pending(cb.message, api, int(cb.data.split(":")[2]), True, t)
             await cb.answer()
         except ApiError as e:
-            await cb.answer(e.message, show_alert=True)
+            await cb.answer(t.error(e), show_alert=True)
 
     @router.callback_query(F.data.regexp(r"^rq:R[A-HJ-NP-Z2-9]{10}$"))
-    async def review_request(cb: CallbackQuery, api: ApiClient):
+    async def review_request(cb: CallbackQuery, api: ApiClient, t: Translator):
         rid = cb.data.split(":")[1]
         try:
             req = (await api.get_request(rid))["request"]
         except ApiError as e:
-            await cb.answer(e.message, show_alert=True)
+            await cb.answer(t.error(e), show_alert=True)
             return
-        kb = decision_keyboard(req) if req["status"] == "PENDING" else None
-        await cb.message.answer(request_card(req), reply_markup=kb)
+        kb = decision_keyboard(t, req) if req["status"] == "PENDING" else None
+        await cb.message.answer(request_card(t, req), reply_markup=kb)
         await cb.answer()
 
     # ------------------------------------------------------ approve / reject
     @router.callback_query(F.data.regexp(r"^(ap|rj):R[A-HJ-NP-Z2-9]{10}:[1-9][0-9]{0,14}$"))
-    async def decide(cb: CallbackQuery, api: ApiClient, bot: Bot):
+    async def decide(cb: CallbackQuery, api: ApiClient, bot: Bot, store: LangStore, t: Translator):
         action, rid, tg = cb.data.split(":")
         if not (valid_request_id(rid) and valid_tg_id(tg)):
-            await cb.answer("Invalid request.", show_alert=True)
+            await cb.answer(t("alert.invalid"), show_alert=True)
             return
         async with _locks[rid]:
             try:
                 res = (await api.approve(rid, tg)) if action == "ap" else (await api.reject(rid, tg))
             except ApiError as e:
-                await cb.answer(e.message, show_alert=True)
+                await cb.answer(t.error(e), show_alert=True)
                 return
             req = res["request"]
 
             if res.get("already_processed"):
                 await cb.message.edit_text(
-                    request_card(req, f"ℹ️ Already processed ({esc(res['status'])}). No action taken."), reply_markup=None)
-                await cb.answer("Already processed.")
+                    request_card(t, req, t("foot.already_processed", status=t.status(res["status"]))), reply_markup=None)
+                await cb.answer(t("alert.already"))
                 return
 
             if res["status"] == "REJECTED":
-                await cb.message.edit_text(request_card(req, "❌ Rejected. The teacher has been notified."), reply_markup=None)
-                await cb.answer("Rejected.")
-                renewal = req.get("type") == "RENEWAL"
+                await cb.message.edit_text(request_card(t, req, t("foot.rejected")), reply_markup=None)
+                await cb.answer(t("alert.rejected"))
                 try:
-                    await bot.send_message(
-                        int(req["tg_user_id"]),
-                        "Your teacher renewal request was not approved." if renewal
-                        else "Your teacher verification request was not approved. You may submit a new request after 24 hours.")
+                    lang = await store.get(int(req["tg_user_id"]))
+                    await bot.send_message(int(req["tg_user_id"]), rejection_message(lang, req.get("type", "")))
                 except TelegramAPIError as exc:
                     log.warning("Could not notify rejected user: %s", type(exc).__name__)
                 return
@@ -183,7 +177,7 @@ def create_router(cfg: Config) -> Router:
             # APPROVED: deliver the one-time plaintext key privately.
             key = res.pop("key")
             try:
-                await deliver_key(bot, req, key, res["expires_at"])
+                await deliver_key(bot, store, req, key, res["expires_at"])
             except TelegramAPIError as exc:
                 log.error("Key delivery failed for %s: %s", rid, type(exc).__name__)
                 del key
@@ -191,16 +185,13 @@ def create_router(cfg: Config) -> Router:
                     await api.delivery_failed(rid)
                 except ApiError:
                     log.error("Rollback after failed delivery also failed for %s", rid)
-                    await cb.message.edit_text(
-                        request_card(req, "⚠️ Delivery failed AND rollback failed. Check the Worker before retrying."), reply_markup=None)
-                    await cb.answer("Delivery failed.", show_alert=True)
+                    await cb.message.edit_text(request_card(t, req, t("foot.delivery_rb_failed")), reply_markup=None)
+                    await cb.answer(t("alert.delivery_failed"), show_alert=True)
                     return
                 req["status"] = "PENDING"
-                await cb.message.edit_text(
-                    request_card(req, "⚠️ The key could not be delivered (the teacher may have blocked the bot). "
-                                      "The key was revoked and the request is PENDING again."),
-                    reply_markup=decision_keyboard(req))
-                await cb.answer("Delivery failed — nothing was issued.", show_alert=True)
+                await cb.message.edit_text(request_card(t, req, t("foot.delivery_failed")),
+                                           reply_markup=decision_keyboard(t, req))
+                await cb.answer(t("alert.delivery_failed"), show_alert=True)
                 return
             del key
             try:
@@ -208,159 +199,137 @@ def create_router(cfg: Config) -> Router:
             except ApiError:
                 log.warning("Could not mark %s delivered", rid)
             await cb.message.edit_text(
-                request_card(req, f"✅ Approved. Key delivered privately. Valid until {fmt_date(res['expires_at'])}."), reply_markup=None)
-            await cb.answer("Approved. Key sent.")
+                request_card(t, req, t("foot.approved", until=fmt_date(res["expires_at"]))), reply_markup=None)
+            await cb.answer(t("alert.approved"))
 
     # ------------------------------------------------------------- teachers
-    async def render_teachers(target, api: ApiClient, offset: int):
+    async def render_teachers(target, api: ApiClient, offset: int, t: Translator):
         data = await api.list_teachers(offset, PAGE)
         items, total = data["items"], data["total"]
         b = InlineKeyboardBuilder()
         if not items:
-            text = "No teachers yet."
+            text = t("adm.teachers_none")
         else:
-            lines = [f"<b>Teachers</b> ({offset + 1}–{offset + len(items)} of {total})", ""]
-            for t in items:
-                lines.append(f"• {esc(t['full_name'])} — {esc(t['school'])}\n   {t['status']} · expires {fmt_date(t['expires_at'])}")
-                b.row(InlineKeyboardButton(text=t["full_name"][:40], callback_data=f"tv:{t['tg_user_id']}"))
+            lines = [t("adm.teachers_header", first=offset + 1, last=offset + len(items), total=total), ""]
+            for it in items:
+                lines.append(t("adm.teacher_row", name=it["full_name"], school=it["school"],
+                               status=t.status(it["status"]), date=fmt_date(it["expires_at"])))
+                b.row(InlineKeyboardButton(text=it["full_name"][:40], callback_data=f"tv:{it['tg_user_id']}"))
             text = "\n".join(lines)
-            nav = nav_row("t", offset, PAGE, total)
+            nav = nav_row(t, "t", offset, PAGE, total)
             if nav:
                 b.row(*nav)
-        b.row(InlineKeyboardButton(text="Back", callback_data="adm:panel"))
+        b.row(InlineKeyboardButton(text=t("btn.back"), callback_data="adm:panel"))
         await target.edit_text(text, reply_markup=b.as_markup())
 
-    def teacher_text(t: dict) -> str:
-        return (
-            f"<b>{esc(t['full_name'])}</b>\n"
-            f"School: {esc(t['school'])}\n"
-            f"Telegram ID: <code>{esc(t['tg_user_id'])}</code>\n"
-            f"Status: <b>{t['status']}</b>\n"
-            f"Key issued: {fmt_date(t['key_issued_at'])} · expires: {fmt_date(t['expires_at'])}\n"
-            f"Key used in app: {'yes' if t['key_redeemed'] else 'no'}\n"
-            f"Renewals: {t['renewals']}"
-        )
-
-    def teacher_kb(t: dict):
+    def teacher_kb(t: Translator, teacher: dict):
         b = InlineKeyboardBuilder()
-        if t["status"] != "REVOKED":
-            b.row(InlineKeyboardButton(text="Revoke Teacher Access", callback_data=f"rv:{t['tg_user_id']}"))
-        b.row(InlineKeyboardButton(text="Back to list", callback_data="adm:teachers"))
+        if teacher["status"] != "REVOKED":
+            b.row(InlineKeyboardButton(text=t("btn.revoke"), callback_data=f"rv:{teacher['tg_user_id']}"))
+        b.row(InlineKeyboardButton(text=t("btn.back_list"), callback_data="adm:teachers"))
         return b.as_markup()
 
     @router.message(Command("teachers"))
-    async def teachers_cmd(message: Message, api: ApiClient):
-        sent = await message.answer("Loading…")
+    async def teachers_cmd(message: Message, api: ApiClient, t: Translator):
+        sent = await message.answer(t("adm.loading"))
         try:
-            await render_teachers(sent, api, 0)
+            await render_teachers(sent, api, 0, t)
         except ApiError as e:
-            await sent.edit_text(esc(e.message))
+            await sent.edit_text(t.error(e))
 
     @router.callback_query(F.data == "adm:teachers")
-    async def teachers_cb(cb: CallbackQuery, api: ApiClient):
+    async def teachers_cb(cb: CallbackQuery, api: ApiClient, t: Translator):
         try:
-            await render_teachers(cb.message, api, 0)
+            await render_teachers(cb.message, api, 0, t)
             await cb.answer()
         except ApiError as e:
-            await cb.answer(e.message, show_alert=True)
+            await cb.answer(t.error(e), show_alert=True)
 
     @router.callback_query(F.data.regexp(r"^pg:t:\d{1,4}$"))
-    async def teachers_page(cb: CallbackQuery, api: ApiClient):
+    async def teachers_page(cb: CallbackQuery, api: ApiClient, t: Translator):
         try:
-            await render_teachers(cb.message, api, int(cb.data.split(":")[2]))
+            await render_teachers(cb.message, api, int(cb.data.split(":")[2]), t)
             await cb.answer()
         except ApiError as e:
-            await cb.answer(e.message, show_alert=True)
+            await cb.answer(t.error(e), show_alert=True)
 
     @router.callback_query(F.data.regexp(r"^tv:[1-9][0-9]{0,14}$"))
-    async def teacher_view(cb: CallbackQuery, api: ApiClient):
+    async def teacher_view(cb: CallbackQuery, api: ApiClient, t: Translator):
         try:
-            t = (await api.get_teacher(cb.data.split(":")[1]))["teacher"]
+            teacher = (await api.get_teacher(cb.data.split(":")[1]))["teacher"]
         except ApiError as e:
-            await cb.answer(e.message, show_alert=True)
+            await cb.answer(t.error(e), show_alert=True)
             return
-        await cb.message.edit_text(teacher_text(t), reply_markup=teacher_kb(t))
+        await cb.message.edit_text(teacher_text(t, teacher), reply_markup=teacher_kb(t, teacher))
         await cb.answer()
 
     # --------------------------------------------------------------- revoke
-    async def ask_revoke(target, api: ApiClient, tg: str, edit: bool):
-        t = (await api.get_teacher(tg))["teacher"]
-        if t["status"] == "REVOKED":
-            text, kb = teacher_text(t) + "\n\nAlready revoked.", None
+    async def ask_revoke(target, api: ApiClient, tg: str, edit: bool, t: Translator):
+        teacher = (await api.get_teacher(tg))["teacher"]
+        if teacher["status"] == "REVOKED":
+            text, kb = teacher_text(t, teacher) + "\n\n" + t("adm.already_revoked"), None
         else:
             b = InlineKeyboardBuilder()
-            b.button(text="Yes, revoke access", callback_data=f"rvc:{tg}")
-            b.button(text="Cancel", callback_data=f"tv:{tg}")
+            b.button(text=t("btn.revoke_yes"), callback_data=f"rvc:{tg}")
+            b.button(text=t("btn.cancel"), callback_data=f"tv:{tg}")
             b.adjust(2)
-            text = teacher_text(t) + "\n\n<b>Revoke this teacher's access? Their key will stop working immediately.</b>"
+            text = teacher_text(t, teacher) + "\n\n" + t("adm.revoke_confirm")
             kb = b.as_markup()
         await (target.edit_text if edit else target.answer)(text, reply_markup=kb)
 
     @router.message(Command("revoke"))
-    async def revoke_cmd(message: Message, command: CommandObject, api: ApiClient):
+    async def revoke_cmd(message: Message, command: CommandObject, api: ApiClient, t: Translator):
         arg = (command.args or "").strip()
         if not valid_tg_id(arg):
-            await message.answer("Usage: <code>/revoke &lt;telegram_user_id&gt;</code>")
+            await message.answer(t("adm.revoke_usage"))
             return
         try:
-            await ask_revoke(message, api, arg, edit=False)
+            await ask_revoke(message, api, arg, False, t)
         except ApiError as e:
-            await message.answer(esc(e.message))
+            await message.answer(t.error(e))
 
     @router.callback_query(F.data.regexp(r"^rv:[1-9][0-9]{0,14}$"))
-    async def revoke_ask_cb(cb: CallbackQuery, api: ApiClient):
+    async def revoke_ask_cb(cb: CallbackQuery, api: ApiClient, t: Translator):
         try:
-            await ask_revoke(cb.message, api, cb.data.split(":")[1], edit=True)
+            await ask_revoke(cb.message, api, cb.data.split(":")[1], True, t)
             await cb.answer()
         except ApiError as e:
-            await cb.answer(e.message, show_alert=True)
+            await cb.answer(t.error(e), show_alert=True)
 
     @router.callback_query(F.data.regexp(r"^rvc:[1-9][0-9]{0,14}$"))
-    async def revoke_confirm(cb: CallbackQuery, api: ApiClient, bot: Bot):
+    async def revoke_confirm(cb: CallbackQuery, api: ApiClient, bot: Bot, store: LangStore, t: Translator):
         tg = cb.data.split(":")[1]
         try:
             res = await api.revoke_teacher(tg)
         except ApiError as e:
-            await cb.answer(e.message, show_alert=True)
+            await cb.answer(t.error(e), show_alert=True)
             return
         if res.get("already_processed"):
-            await cb.message.edit_text("Teacher access was already revoked.", reply_markup=None)
+            await cb.message.edit_text(t("adm.revoked_already"), reply_markup=None)
             await cb.answer()
             return
-        await cb.message.edit_text(f"Teacher <code>{esc(tg)}</code> revoked. Their key no longer works.", reply_markup=None)
-        await cb.answer("Revoked.")
+        await cb.message.edit_text(t("adm.revoked_done", tg=tg), reply_markup=None)
+        await cb.answer(t("alert.revoked"))
         try:
-            await bot.send_message(int(tg), "Your ENM11 teacher access has been revoked by the administrator.")
+            await bot.send_message(int(tg), tr_for(await store.get(int(tg)), "notify.revoked"))
         except TelegramAPIError:
             pass
 
     # ---------------------------------------------------------------- stats
-    async def stats_text(api: ApiClient) -> str:
-        s = await api.stats()
-        return (
-            "<b>ENM11 teacher statistics</b>\n\n"
-            f"Pending requests: <b>{s['pending']}</b>\n"
-            f"Teachers total: <b>{s['teachers_total']}</b>\n"
-            f"Active: {s['active']} (expiring within 7 days: {s['expiring_7d']})\n"
-            f"Expired: {s['expired']}\n"
-            f"Revoked: {s['revoked']}"
-        )
-
     @router.message(Command("stats"))
-    async def stats_cmd(message: Message, api: ApiClient):
+    async def stats_cmd(message: Message, api: ApiClient, t: Translator):
         try:
-            await message.answer(await stats_text(api))
+            await message.answer(stats_text(t, await api.stats()))
         except ApiError as e:
-            await message.answer(esc(e.message))
+            await message.answer(t.error(e))
 
     @router.callback_query(F.data == "adm:stats")
-    async def stats_cb(cb: CallbackQuery, api: ApiClient):
+    async def stats_cb(cb: CallbackQuery, api: ApiClient, t: Translator):
         try:
-            b = InlineKeyboardBuilder().button(text="Back", callback_data="adm:panel")
-            await cb.message.edit_text(await stats_text(api), reply_markup=b.as_markup())
+            await cb.message.edit_text(stats_text(t, await api.stats()), reply_markup=back_keyboard(t))
             await cb.answer()
         except ApiError as e:
-            await cb.answer(e.message, show_alert=True)
+            await cb.answer(t.error(e), show_alert=True)
 
     return router
 
@@ -371,14 +340,14 @@ def create_guard_router() -> Router:
     router = Router(name="admin-guard")
 
     @router.message(Command("admin", "pending", "teachers", "revoke", "stats"))
-    async def deny_cmd(message: Message, api: ApiClient):
-        await message.answer(RESTRICTED)
+    async def deny_cmd(message: Message, api: ApiClient, t: Translator):
+        await message.answer(t("restricted"))
         if message.from_user:
             await api.audit(message.from_user.id, "unauthorized_admin_attempt", "command")
 
     @router.callback_query(F.data.regexp(ADMIN_CALLBACK_RE))
-    async def deny_cb(cb: CallbackQuery, api: ApiClient):
-        await cb.answer(RESTRICTED, show_alert=True)
+    async def deny_cb(cb: CallbackQuery, api: ApiClient, t: Translator):
+        await cb.answer(t("restricted"), show_alert=True)
         await api.audit(cb.from_user.id, "unauthorized_admin_attempt", "callback")
 
     return router

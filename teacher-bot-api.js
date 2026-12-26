@@ -581,6 +581,23 @@ async function auditEndpoint(env, body) {
   return json({ ok: true });
 }
 
+// ------------------------------------------------------- language preference
+
+const LANGS = new Set(['fa', 'en']);
+
+async function getLang(env, tg) {
+  const v = await env.ENM_KV.get(`lang:${tg}`);
+  return json({ ok: true, lang: LANGS.has(v) ? v : null });
+}
+
+async function setLang(env, tg, body) {
+  if (typeof body.lang !== 'string' || !LANGS.has(body.lang)) {
+    throw new HttpError(400, 'bad_request', 'Unsupported language.');
+  }
+  if ((await env.ENM_KV.get(`lang:${tg}`)) !== body.lang) await env.ENM_KV.put(`lang:${tg}`, body.lang);
+  return json({ ok: true, lang: body.lang });
+}
+
 // --------------------------------------------------------- public redemption
 
 async function redeem(request, env) {
@@ -679,6 +696,10 @@ export async function handleTeacherBotApi(request, env) {
       return await deliveryFailed(env, id, body);
     }
     if ((r = sub.match(/^\/users\/([0-9]+)\/status$/)) && m === 'GET') return await userStatus(env, tgId(r[1]));
+    if ((r = sub.match(/^\/users\/([0-9]+)\/lang$/))) {
+      if (m === 'GET') return await getLang(env, tgId(r[1]));
+      if (m === 'POST') return await setLang(env, tgId(r[1]), body);
+    }
     if ((r = sub.match(/^\/teachers\/([0-9]+)$/)) && m === 'GET') return await getTeacher(env, tgId(r[1]), url);
     if ((r = sub.match(/^\/teachers\/([0-9]+)\/revoke$/)) && m === 'POST') return await revokeTeacher(env, tgId(r[1]), body);
 

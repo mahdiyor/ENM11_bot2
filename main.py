@@ -12,29 +12,31 @@ from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, BotCommandScopeChat, ErrorEvent
 
-from bot import admin, renewal, verification
+from bot import admin, language, renewal, verification
 from bot.api_client import ApiClient
 from bot.config import Config, ConfigError
-from bot.middleware import RateLimitMiddleware
+from bot.langstore import LangStore
+from bot.middleware import LangMiddleware, RateLimitMiddleware
 from bot.security import RateLimiter, RedactingFilter
-from bot.ui import GENERIC_ERROR
+from bot.ui import GENERIC_ERROR_BILINGUAL
 
 log = logging.getLogger("enm11")
 
 USER_COMMANDS = [
-    BotCommand(command="start", description="Main menu"),
-    BotCommand(command="request", description="Request teacher access"),
-    BotCommand(command="status", description="Check verification status"),
-    BotCommand(command="renew", description="Renew teacher access"),
-    BotCommand(command="cancel", description="Cancel current action"),
-    BotCommand(command="help", description="Help"),
+    BotCommand(command="start", description="Main menu · منوی اصلی"),
+    BotCommand(command="request", description="Request access · درخواست دسترسی"),
+    BotCommand(command="status", description="Status · وضعیت"),
+    BotCommand(command="renew", description="Renew access · تمدید دسترسی"),
+    BotCommand(command="language", description="Language · زبان"),
+    BotCommand(command="cancel", description="Cancel · انصراف"),
+    BotCommand(command="help", description="Help · راهنما"),
 ]
 ADMIN_COMMANDS = USER_COMMANDS + [
-    BotCommand(command="admin", description="Admin panel"),
-    BotCommand(command="pending", description="Pending requests"),
-    BotCommand(command="teachers", description="Teacher list"),
-    BotCommand(command="revoke", description="Revoke teacher: /revoke <id>"),
-    BotCommand(command="stats", description="Statistics"),
+    BotCommand(command="admin", description="Admin panel · پنل مدیر"),
+    BotCommand(command="pending", description="Pending requests · درخواست‌های در انتظار"),
+    BotCommand(command="teachers", description="Teachers · معلمان"),
+    BotCommand(command="revoke", description="Revoke: /revoke <id> · لغو دسترسی"),
+    BotCommand(command="stats", description="Statistics · آمار"),
 ]
 
 
@@ -46,15 +48,19 @@ def setup_logging(level: str) -> None:
     logging.getLogger("aiohttp").setLevel(logging.WARNING)
 
 
-def build_dispatcher(cfg: Config, api: ApiClient) -> Dispatcher:
-    dp = Dispatcher(storage=MemoryStorage(), api=api, cfg=cfg)
+def build_dispatcher(cfg: Config, api: ApiClient, store: LangStore | None = None) -> Dispatcher:
+    store = store or LangStore(api)
+    dp = Dispatcher(storage=MemoryStorage(), api=api, cfg=cfg, store=store)
     limiter = RateLimiter(limit=20, window_seconds=60)
-    mw = RateLimitMiddleware(limiter, cfg.admin_id)
-    dp.message.outer_middleware(mw)
-    dp.callback_query.outer_middleware(mw)
+    # Order matters: rate limit first, then language resolution (injects `t`).
+    rate, lang = RateLimitMiddleware(limiter, cfg.admin_id), LangMiddleware(store, cfg.admin_id)
+    for observer in (dp.message, dp.callback_query):
+        observer.outer_middleware(rate)
+        observer.outer_middleware(lang)
 
-    # Order matters: the real admin router first, then user flows, then the guard
-    # that refuses admin commands/buttons from everybody else.
+    # Order matters: language (/start, switching) first, then the real admin router, then user
+    # flows, then the guard that refuses admin commands/buttons from everybody else.
+    dp.include_router(language.create_router())
     dp.include_router(admin.create_router(cfg))
     dp.include_router(renewal.create_router())
     dp.include_router(verification.create_router())
@@ -67,9 +73,9 @@ def build_dispatcher(cfg: Config, api: ApiClient) -> Dispatcher:
         update = event.update
         try:
             if update.callback_query:
-                await update.callback_query.answer(GENERIC_ERROR, show_alert=True)
+                await update.callback_query.answer(GENERIC_ERROR_BILINGUAL, show_alert=True)
             elif update.message:
-                await update.message.answer(GENERIC_ERROR)
+                await update.message.answer(GENERIC_ERROR_BILINGUAL)
         except Exception:  # noqa: BLE001
             pass
         return True
