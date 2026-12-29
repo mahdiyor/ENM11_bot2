@@ -140,6 +140,8 @@ MESSAGES = {
     "err.unreachable": "The verification service is temporarily unavailable. Please try again shortly.",
     "err.service": "The service is not available right now. Please contact the administrator.",
     "err.internal": "Internal error. Please try again later.",
+    "err.bad_response": "The verification service is not set up correctly. Please contact the administrator.",
+    "ops.worker_failed": "⚠️ The bot is running, but the Worker check failed:\n<code>{detail}</code>",
 
     # ---- admin panel
     "adm.title": "<b>ENM11 Administration</b>",

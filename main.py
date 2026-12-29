@@ -15,6 +15,7 @@ from aiogram.types import BotCommand, BotCommandScopeChat, ErrorEvent
 from bot import admin, language, renewal, verification
 from bot.api_client import ApiClient
 from bot.config import Config, ConfigError
+from bot.i18n import tr
 from bot.langstore import LangStore
 from bot.middleware import LangMiddleware, RateLimitMiddleware
 from bot.security import RateLimiter, RedactingFilter
@@ -94,7 +95,8 @@ async def run() -> None:
     api = ApiClient(cfg.api_base_url, cfg.api_secret, cfg.admin_id, cfg.request_timeout)
     await api.start()
     bot = Bot(cfg.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    dp = build_dispatcher(cfg, api)
+    store = LangStore(api)
+    dp = build_dispatcher(cfg, api, store)
 
     try:
         me = await bot.get_me()
@@ -104,6 +106,17 @@ async def run() -> None:
             await bot.set_my_commands(ADMIN_COMMANDS, scope=BotCommandScopeChat(chat_id=cfg.admin_id))
         except Exception as exc:  # admin has not started the bot yet
             log.warning("Could not set admin command menu (admin must send /start to the bot first): %s", type(exc).__name__)
+
+        ok, detail = await api.check()
+        if ok:
+            log.info("Worker check OK.")
+        else:
+            log.error("Worker check FAILED: %s", detail)
+            try:
+                lang = await store.get_or_default(cfg.admin_id)
+                await bot.send_message(cfg.admin_id, tr(lang, "ops.worker_failed", detail=detail))
+            except Exception as exc:  # admin has not started the bot yet
+                log.warning("Could not tell the administrator about the failed check: %s", type(exc).__name__)
 
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):

@@ -17,6 +17,19 @@ log = logging.getLogger("enm11.api")
 
 API_PREFIX = "/bot/v1"
 
+WORKER_CHECK_HINTS = {
+    "bad_response": "The Worker did not answer with JSON. Check that API_BASE_URL is your ENM11 Worker URL and that "
+                    "teacher-bot-api.js is integrated in its fetch handler and deployed.",
+    "unreachable": "The Worker URL could not be reached. Check API_BASE_URL.",
+    "unauthorized": "The Worker rejected the signature. BOT_API_SECRET must be identical in Railway and in the Worker "
+                    "(wrangler secret put BOT_API_SECRET).",
+    "replay": "The Worker rejected the signature. BOT_API_SECRET must be identical in Railway and in the Worker.",
+    "misconfigured": "The Worker has no BOT_API_SECRET (or it is shorter than 32 characters).",
+    "forbidden": "ADMIN_TELEGRAM_ID differs between Railway and the Worker secret ADMIN_TELEGRAM_ID.",
+    "internal": "The Worker crashed. Check that the ENM_KV namespace is bound in wrangler.toml and the Worker logs.",
+    "not_found": "The Worker has no /bot/v1 routes. Integrate and deploy teacher-bot-api.js.",
+}
+
 
 class ApiClient:
     def __init__(self, base_url: str, secret: str, admin_id: int, timeout: float = 15.0):
@@ -61,15 +74,31 @@ class ApiClient:
             log.warning("Worker unreachable: %s", type(exc).__name__)
             raise ApiError(503, "unreachable", "The verification service is temporarily unavailable. Please try again shortly.") from exc
 
-        if status >= 400 or not isinstance(payload, dict) or not payload.get("ok"):
-            err = (payload or {}).get("error", {}) if isinstance(payload, dict) else {}
+        route = API_PREFIX + path  # never log the query string or the body
+        if not isinstance(payload, dict):
+            # Not our Worker module: an HTML/plain-text page (wrong URL, route not integrated,
+            # Cloudflare error page, ...). Say exactly that in the logs.
+            log.error("Worker answered %s %s with a non-JSON response (HTTP %s). Check API_BASE_URL and that "
+                      "teacher-bot-api.js is integrated in the Worker's fetch handler.", method, route, status)
+            raise ApiError(status, "bad_response", "Unexpected response from the Worker.")
+        if status >= 400 or not payload.get("ok"):
+            err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
             code = err.get("code", "error")
+            log.warning("Worker error: %s %s -> HTTP %s code=%s", method, route, status, code)
             if status in (401, 500) and code in ("unauthorized", "replay", "misconfigured"):
                 log.error("Worker rejected bot credentials (code=%s). Check BOT_API_SECRET and clock.", code)
                 raise ApiError(status, code, "The service is not available right now. Please contact the administrator.")
             extra = {k: v for k, v in err.items() if k not in ("code", "message")}
             raise ApiError(status, code, err.get("message", "Request failed."), extra)
         return payload
+
+    async def check(self) -> tuple[bool, str]:
+        """Startup self-test of the Worker link. Returns (ok, English explanation of what to fix)."""
+        try:
+            await self.stats()
+            return True, "ok"
+        except ApiError as e:
+            return False, WORKER_CHECK_HINTS.get(e.code, f"Worker error code '{e.code}' (HTTP {e.status}).")
 
     # ------------------------------------------------------------ user side
     async def create_request(self, tg_user_id: int, username: str | None, full_name: str, school: str, teacher_info: str):
